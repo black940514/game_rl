@@ -1,0 +1,28 @@
+# Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+
+# Numerical computing
+numpy>=1.24.0
+
+# Screen capture and control
+pyautogui>=0.9.54
+mss>=9.0.1
+Pillow>=10.0.0
+
+# Plotting
+matplotlib>=3.7.0
+
+# Image processing for game state detection
+opencv-python>=4.8.0
+
+# GUI
+PyQt5>=5.15.0
+PyQtWebEngine>=5.15.0
+
+# Optional: OCR for reward calculation
+# pytesseract>=0.3.10
+
+# Optional: Jupyter notebook support
+# jupyter>=1.0.0
+# ipykernel>=6.25.0
