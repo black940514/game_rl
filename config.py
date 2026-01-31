@@ -19,12 +19,12 @@ class Config:
     # (x, y, width, height) 형식
     SCREEN_REGION = None
 
-    # 액션 공간 정의
-    ACTION_SPACE = ['left', 'right', 'up', 'down', 'space', 'noop']
+    # 액션 공간 정의 (기본 방향 + 대각선 조합)
+    ACTION_SPACE = ['left', 'right', 'up', 'down', 'up+right', 'up+left', 'down+right', 'down+left', 'space', 'noop']
 
     # 화면 전처리
-    GRAYSCALE = True  # 그레이스케일 변환 여부
-    RESIZE_SHAPE = (84, 84)  # 리사이즈 크기
+    GRAYSCALE = False  # 그레이스케일 변환 여부 (False: RGB 사용, 색상 정보 보존)
+    RESIZE_SHAPE = (160, 160)  # 리사이즈 크기 (더 높은 해상도로 상세 정보 보존)
     FRAME_SKIP = 4  # 프레임 스킵 (액션을 몇 프레임 동안 유지할지)
 
     # ==================== PPO 하이퍼파라미터 ====================

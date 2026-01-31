@@ -396,7 +396,7 @@ def main():
     env = SWFGameEnv(
         swf_file_path=args.swf,
         screen_region=screen_region,
-        action_space=['left', 'right', 'up', 'down', 'noop'],
+        action_space=['left', 'right', 'up', 'down', 'up+right', 'up+left', 'down+right', 'down+left', 'noop'],
         frame_skip=args.frame_skip,
         grayscale=True,
         resize_shape=(84, 84)

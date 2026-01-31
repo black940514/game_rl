@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 import numpy as np
 from models import ActorCritic
@@ -72,6 +73,10 @@ class PPO:
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
 
         self.memory = PPOMemory()
+        
+        # 전문가 데이터 저장 (하이브리드 학습용)
+        self.expert_states = None
+        self.expert_actions = None
 
     def select_action(self, state, deterministic=False):
         """Action 선택"""
@@ -85,6 +90,18 @@ class PPO:
     def store_transition(self, state, action, log_prob, value, reward, done):
         """경험 저장"""
         self.memory.add(state, action, log_prob, value, reward, done)
+    
+    def set_expert_data(self, expert_states, expert_actions):
+        """
+        전문가 데이터 설정 (하이브리드 학습용)
+        
+        Args:
+            expert_states: 전문가 상태 배열 (N, H, W, C)
+            expert_actions: 전문가 액션 배열 (N,)
+        """
+        self.expert_states = expert_states
+        self.expert_actions = expert_actions
+        print(f"Expert data set: {len(expert_states)} samples")
 
     def compute_gae(self, rewards, values, dones, next_value):
         """Generalized Advantage Estimation 계산"""
@@ -102,8 +119,16 @@ class PPO:
 
         return advantages, returns
 
-    def update(self, n_epochs=4, batch_size=64):
-        """PPO 업데이트"""
+    def update(self, n_epochs=4, batch_size=64, expert_data=None, bc_coef=0.0):
+        """
+        PPO 업데이트 (하이브리드 학습 지원)
+        
+        Args:
+            n_epochs: 학습 에폭 수
+            batch_size: 배치 크기
+            expert_data: (expert_states, expert_actions) 튜플 (선택적)
+            bc_coef: Behavioral Cloning 손실 가중치 (0.0 = 순수 PPO)
+        """
         self.model.train()
 
         # 메모리에서 데이터 가져오기
@@ -128,10 +153,30 @@ class PPO:
         # Advantage normalization
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
+        # 전문가 데이터 준비 (BC 손실용)
+        expert_states_tensor = None
+        expert_actions_tensor = None
+        if bc_coef > 0.0:
+            if expert_data is not None:
+                expert_states, expert_actions = expert_data
+            elif self.expert_states is not None and self.expert_actions is not None:
+                expert_states = self.expert_states
+                expert_actions = self.expert_actions
+            else:
+                bc_coef = 0.0  # 전문가 데이터가 없으면 BC 손실 비활성화
+            
+            if bc_coef > 0.0:
+                # 전문가 데이터에서 샘플링 (전체 데이터가 너무 클 수 있음)
+                n_expert_samples = min(len(expert_states), len(states) * 2)  # PPO 데이터의 2배까지
+                expert_indices = np.random.choice(len(expert_states), n_expert_samples, replace=False)
+                expert_states_tensor = torch.FloatTensor(expert_states[expert_indices]).to(self.device)
+                expert_actions_tensor = torch.LongTensor(expert_actions[expert_indices]).to(self.device)
+
         # 여러 epoch 동안 학습
         total_loss = 0
         total_policy_loss = 0
         total_value_loss = 0
+        total_bc_loss = 0
         total_entropy = 0
         n_updates = 0
 
@@ -166,8 +211,23 @@ class PPO:
                 # Entropy bonus (exploration)
                 entropy_loss = -entropy.mean()
 
-                # Total loss
-                loss = policy_loss + self.value_coef * value_loss + self.entropy_coef * entropy_loss
+                # Behavioral Cloning 손실 (전문가 데이터가 있을 때만)
+                bc_loss = torch.tensor(0.0).to(self.device)
+                if bc_coef > 0.0 and expert_states_tensor is not None:
+                    # 전문가 데이터에서 배치 샘플링
+                    n_bc_samples = min(batch_size, len(expert_states_tensor))
+                    bc_indices = np.random.choice(len(expert_states_tensor), n_bc_samples, replace=False)
+                    bc_batch_states = expert_states_tensor[bc_indices]
+                    bc_batch_actions = expert_actions_tensor[bc_indices]
+                    
+                    # Forward pass
+                    bc_logits, _ = self.model.forward(bc_batch_states)
+                    
+                    # Cross-entropy loss
+                    bc_loss = F.cross_entropy(bc_logits, bc_batch_actions)
+
+                # Total loss = PPO 손실 + BC 손실
+                loss = policy_loss + self.value_coef * value_loss + self.entropy_coef * entropy_loss + bc_coef * bc_loss
 
                 # Backpropagation
                 self.optimizer.zero_grad()
@@ -178,6 +238,7 @@ class PPO:
                 total_loss += loss.item()
                 total_policy_loss += policy_loss.item()
                 total_value_loss += value_loss.item()
+                total_bc_loss += bc_loss.item() if isinstance(bc_loss, torch.Tensor) else 0.0
                 total_entropy += entropy.mean().item()
                 n_updates += 1
 
@@ -188,7 +249,9 @@ class PPO:
             'loss': total_loss / n_updates,
             'policy_loss': total_policy_loss / n_updates,
             'value_loss': total_value_loss / n_updates,
-            'entropy': total_entropy / n_updates
+            'bc_loss': total_bc_loss / n_updates if bc_coef > 0.0 else 0.0,
+            'entropy': total_entropy / n_updates,
+            'bc_coef': bc_coef
         }
 
     def save(self, path):

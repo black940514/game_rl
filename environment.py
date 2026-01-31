@@ -6,6 +6,7 @@ from PIL import Image
 import subprocess
 import os
 import cv2
+from collections import deque
 
 
 class SWFGameEnv:
@@ -21,8 +22,8 @@ class SWFGameEnv:
         screen_region=None,  # (x, y, width, height) 또는 None (자동 감지)
         action_space=None,  # 사용 가능한 액션 리스트 (예: ['left', 'right', 'up', 'down', 'space'])
         frame_skip=4,  # 몇 프레임마다 action을 실행할지
-        grayscale=True,  # 그레이스케일 변환 여부
-        resize_shape=(84, 84),  # 리사이즈 크기
+        grayscale=False,  # 그레이스케일 변환 여부 (False: RGB 사용, 색상 정보 보존)
+        resize_shape=(160, 160),  # 리사이즈 크기 (더 높은 해상도로 상세 정보 보존)
     ):
         self.swf_file_path = swf_file_path
         self.window_name = window_name
@@ -31,9 +32,9 @@ class SWFGameEnv:
         self.grayscale = grayscale
         self.resize_shape = resize_shape
 
-        # 액션 공간 정의 (기본값: 방향키 + 스페이스)
+        # 액션 공간 정의 (기본값: 방향키 + 대각선 조합 + 스페이스)
         if action_space is None:
-            self.action_space = ['left', 'right', 'up', 'down', 'space', 'noop']
+            self.action_space = ['left', 'right', 'up', 'down', 'up+right', 'up+left', 'down+right', 'down+left', 'space', 'noop']
         else:
             self.action_space = action_space
 
@@ -46,8 +47,9 @@ class SWFGameEnv:
         self.game_running = False
         self.game_process = None  # 게임 프로세스 추적
 
-        # 이전 프레임 저장 (프레임 스택용)
-        self.prev_frames = []
+        # 프레임 스택 설정 (최근 4프레임을 쌓아 속도/방향 정보 제공)
+        self.frame_stack_size = 4
+        self.frame_stack = deque(maxlen=self.frame_stack_size)
 
         # 게임 상태 추적 (World's Hardest Game)
         self.prev_yellow_pixels = 0  # 이전 프레임의 노란색 픽셀 수
@@ -55,6 +57,10 @@ class SWFGameEnv:
         self.deaths = 0  # 사망 횟수
         self.total_steps = 0  # 총 스텝 수
         self.prev_red_position = None  # 이전 빨간 사각형 위치
+        self.initial_red_position = None  # 초기 빨간 사각형 위치 (리셋 감지용)
+        self.prev_distance_to_goal = None  # 이전 프레임의 목표(초록 영역)까지의 거리
+        self.reset_detected = False  # 리셋 감지 플래그 (중복 감지 방지)
+        self.consecutive_reset_frames = 0  # 연속 리셋 프레임 수
         
         # Restart 버튼 좌표 (선택적)
         self.restart_key = 'r'  # 기본값: R 키
@@ -340,11 +346,18 @@ class SWFGameEnv:
         upper_green = np.array([80, 255, 255])
         mask_green = cv2.inRange(hsv, lower_green, upper_green)
 
+        # 흰색 (시작 지점/안전 영역)
+        # HSV에서 흰색: S(채도)가 낮고 V(명도)가 높음
+        lower_white = np.array([0, 0, 200])  # 채도 낮음, 명도 높음
+        upper_white = np.array([180, 30, 255])
+        mask_white = cv2.inRange(hsv, lower_white, upper_white)
+
         # 픽셀 수 계산
         red_pixels = np.sum(mask_red > 0)
         blue_pixels = np.sum(mask_blue > 0)
         yellow_pixels = np.sum(mask_yellow > 0)
         green_pixels = np.sum(mask_green > 0)
+        white_pixels = np.sum(mask_white > 0)
 
         # 중심 좌표 계산
         def get_center(mask):
@@ -356,10 +369,11 @@ class SWFGameEnv:
             return None
 
         return {
-            'red': {'pixels': red_pixels, 'center': get_center(mask_red)},
-            'blue': {'pixels': blue_pixels, 'center': get_center(mask_blue)},
-            'yellow': {'pixels': yellow_pixels, 'center': get_center(mask_yellow)},
-            'green': {'pixels': green_pixels, 'center': get_center(mask_green)},
+            'red': {'pixels': red_pixels, 'center': get_center(mask_red), 'mask': mask_red},
+            'blue': {'pixels': blue_pixels, 'center': get_center(mask_blue), 'mask': mask_blue},
+            'yellow': {'pixels': yellow_pixels, 'center': get_center(mask_yellow), 'mask': mask_yellow},
+            'green': {'pixels': green_pixels, 'center': get_center(mask_green), 'mask': mask_green},
+            'white': {'pixels': white_pixels, 'center': get_center(mask_white), 'mask': mask_white},
         }
 
     def send_key(self, key, hold_duration=0.04):
@@ -369,11 +383,25 @@ class SWFGameEnv:
         ✅ 입력은 "키 눌렀다 떼기"를 표준으로
         계속 누름(keyDown 유지)은 버그가 잘 납니다(특히 포커스 흔들릴 때)
         기본은: keyDown → 짧게(20~60ms) → keyUp
+        
+        조합 액션 지원: 'up+right', 'up+left', 'down+right', 'down+left'
         """
         try:
-            pyautogui.keyDown(key)
-            time.sleep(hold_duration)  # 20~60ms (기본 40ms)
-            pyautogui.keyUp(key)
+            # 조합 액션 처리 (예: 'up+right')
+            if '+' in key:
+                keys = key.split('+')
+                # 두 키를 동시에 누름
+                for k in keys:
+                    pyautogui.keyDown(k.strip())
+                time.sleep(hold_duration)  # 20~60ms (기본 40ms)
+                # 역순으로 키를 떼기 (중요: 입력 순서와 반대로)
+                for k in reversed(keys):
+                    pyautogui.keyUp(k.strip())
+            else:
+                # 단일 키 입력
+                pyautogui.keyDown(key)
+                time.sleep(hold_duration)  # 20~60ms (기본 40ms)
+                pyautogui.keyUp(key)
             time.sleep(0.01)  # 키 입력 후 짧은 대기
         except Exception as e:
             print(f"Failed to send key '{key}': {e}")
@@ -458,13 +486,29 @@ class SWFGameEnv:
                     observations.append(obs)
                     rgb_images.append(rgb_img)
         
-        # 마지막 관찰값 사용 (또는 평균)
+        # 마지막 관찰값 사용
         if observations:
             observation = observations[-1]  # 마지막 프레임 사용
             rgb_image = rgb_images[-1]
         else:
             # 캡처 실패 시 기본값
             observation, rgb_image = self.capture_screen(return_rgb=True)
+        
+        # 프레임 스택에 새 프레임 추가
+        # observation shape: (H, W, C) 또는 (H, W)
+        if observation.ndim == 2:
+            # 그레이스케일 2D -> 3D로 변환
+            observation = np.expand_dims(observation, axis=-1)
+        
+        self.frame_stack.append(observation.copy())
+        
+        # 프레임 스택이 아직 채워지지 않았으면 마지막 프레임으로 채움
+        while len(self.frame_stack) < self.frame_stack_size:
+            self.frame_stack.append(observation.copy())
+        
+        # 프레임 스택을 하나의 관찰값으로 결합
+        # (H, W, C) * 4 -> (H, W, C*4)
+        stacked_observation = np.concatenate(list(self.frame_stack), axis=-1)
 
         # 색상 감지
         colors = self.detect_colors(rgb_image)
@@ -486,7 +530,7 @@ class SWFGameEnv:
             'step': self.total_steps
         }
 
-        return observation, reward, done, info
+        return stacked_observation, reward, done, info
 
     def reset(self):
         """
@@ -514,9 +558,17 @@ class SWFGameEnv:
         self.deaths = 0
         self.total_steps = 0
         self.prev_red_position = None
+        self.initial_red_position = None
         self.prev_yellow_pixels = 0
         self.initial_yellow_pixels = 0
+        self.prev_distance_to_goal = None
+        self.prev_progress = 0.0  # 이전 진행도 (진행도 보상용)
+        self.reset_detected = False  # 리셋 감지 플래그 초기화
+        self.consecutive_reset_frames = 0  # 연속 리셋 프레임 수 초기화
 
+        # 프레임 스택 초기화
+        self.frame_stack.clear()
+        
         # 초기 화면 캡처 및 색상 감지
         time.sleep(0.5)  # 게임이 안정화될 때까지 대기
         
@@ -530,14 +582,27 @@ class SWFGameEnv:
 
             # 빨간 사각형 초기 위치 저장
             if colors['red']['center'] is not None:
+                self.initial_red_position = colors['red']['center']
                 self.prev_red_position = colors['red']['center']
         except Exception as e:
             print(f"Warning: Failed to capture initial state: {e}")
             # 기본 관찰값 반환
             observation = self.capture_screen(return_rgb=False)
+        
+        # 프레임 스택을 초기 프레임으로 채움
+        # observation shape: (H, W, C) 또는 (H, W)
+        if observation.ndim == 2:
+            observation = np.expand_dims(observation, axis=-1)
+        
+        # 같은 프레임으로 스택 채우기
+        for _ in range(self.frame_stack_size):
+            self.frame_stack.append(observation.copy())
+        
+        # 프레임 스택을 하나의 관찰값으로 결합
+        stacked_observation = np.concatenate(list(self.frame_stack), axis=-1)
 
         print(f"Environment reset complete (initial coins: {self.initial_yellow_pixels} pixels)")
-        return observation
+        return stacked_observation
 
     def _calculate_reward(self, observation, colors):
         """
@@ -546,13 +611,13 @@ class SWFGameEnv:
         보상 설계:
         - 노란 코인 수집: +1.0 per coin
         - 초록 영역 도달 (모든 코인 수집 후): +10.0
-        - 파란 적과 충돌 (사망): -1.0
-        - 목표를 향한 이동: +0.01
-        - 시간 경과: -0.001 (시간 페널티)
+        - 파란 적과 충돌 (사망): -5.0 or -2.0
+        - 목표(초록 영역)로의 거리 감소: +0.01 per 픽셀 (최대 +0.1)
+        - 시간 경과: -0.001 * (1 + steps * 0.001) (스텝 수에 비례하여 증가)
         """
         reward = 0.0
 
-        # 1. 코인 수집 보상
+        # 1. 코인 수집 보상 (즉시 보상)
         yellow_pixels = colors['yellow']['pixels']
         if yellow_pixels < self.prev_yellow_pixels:
             coins_collected = (self.prev_yellow_pixels - yellow_pixels)
@@ -564,43 +629,247 @@ class SWFGameEnv:
 
         self.prev_yellow_pixels = yellow_pixels
 
+        # 1-1. 진행도 보상: 코인 수집 진행도에 따른 보상
+        if self.initial_yellow_pixels > 0:
+            # 진행도 계산: (초기 코인 - 현재 코인) / 초기 코인
+            progress = (self.initial_yellow_pixels - yellow_pixels) / self.initial_yellow_pixels
+            progress = max(0.0, min(1.0, progress))  # 0~1 사이로 클리핑
+            
+            # 진행도에 따라 보상 제공 (진행도가 높을수록 더 큰 보상)
+            # 예: 0% -> 0, 25% -> 0.5, 50% -> 1.0, 75% -> 1.5, 100% -> 2.0
+            progress_reward = progress * 2.0  # 최대 2.0 보상
+            
+            # 이전 진행도와 비교하여 증가분만 보상 (중복 보상 방지)
+            if not hasattr(self, 'prev_progress'):
+                self.prev_progress = 0.0
+            
+            progress_increase = progress - self.prev_progress
+            if progress_increase > 0.01:  # 1% 이상 진행도 증가 시
+                # 진행도 증가분에 비례한 보상 (최대 0.1 per step)
+                incremental_reward = min(progress_increase * 10.0, 0.1)
+                reward += incremental_reward
+                if progress_increase > 0.05:  # 5% 이상 증가 시 로그
+                    print(f"  [Reward] Progress reward! +{incremental_reward:.3f} (Progress: {progress*100:.1f}%)")
+                self.prev_progress = progress
+        else:
+            self.prev_progress = 0.0
+
         # 2. 초록 영역 도달 보상 (모든 코인 수집 후)
         red_center = colors['red']['center']
         green_pixels = colors['green']['pixels']
-
+        green_mask = colors['green'].get('mask')
+        
+        # 게임 클리어 여부 확인 (초록 영역에 플레이어가 있는지)
+        game_cleared = False
         if yellow_pixels < 50:  # 거의 모든 코인 수집
-            if green_pixels > 1000 and red_center is not None:
+            if green_pixels > 1000 and red_center is not None and green_mask is not None:
                 # 빨간 사각형이 초록 영역에 있는지 확인
-                # 초록색 픽셀이 많고 빨간색이 감지되면 목표 도달
-                reward += 10.0
-                print(f"  [Reward] Reached goal! +10.0")
+                h, w = green_mask.shape[:2]
+                if 0 <= red_center[0] < w and 0 <= red_center[1] < h:
+                    if green_mask[red_center[1], red_center[0]] > 0:
+                        # 목표 도달 (게임 클리어)
+                        game_cleared = True
+                        reward += 10.0
+                        print(f"  [Reward] Reached goal! +10.0")
 
-        # 3. 파란 적과의 충돌 감지
-        # 빨간 사각형이 사라지거나 크기가 크게 줄어들면 충돌로 간주
+        # 3. 충돌 및 리셋 감지 (게임 클리어 시 스킵)
+        red_center = colors['red']['center']
         red_pixels = colors['red']['pixels']
-        if red_pixels < 50 and self.total_steps > 5:  # 초기 프레임 제외
-            reward -= 1.0
-            self.deaths += 1
-            print(f"  [Reward] Death! -1.0 (Total deaths: {self.deaths})")
+        blue_center = colors['blue']['center']
+        blue_pixels = colors['blue']['pixels']
+        
+        collision_detected = False
+        reset_detected_this_step = False
+        
+        # 게임 클리어 시 충돌 감지 스킵
+        if not game_cleared:
+            # 정확한 리셋 감지 (여러 조건 조합)
+            reset_detected_this_step = self._detect_reset(colors, red_center, red_pixels, yellow_pixels)
+            
+            if reset_detected_this_step and not self.reset_detected:
+                # 리셋 감지 (중복 방지)
+                self.reset_detected = True
+                self.consecutive_reset_frames += 1
+                collision_detected = True
+                reward -= 5.0
+                self.deaths += 1
+                print(f"  [Reward] Reset detected! -5.0 (Total deaths: {self.deaths})")
+                # 리셋 감지 후 상태 초기화
+                self._handle_reset(colors)
+            elif not reset_detected_this_step:
+                # 리셋이 아닌 경우 플래그 초기화
+                self.reset_detected = False
+                self.consecutive_reset_frames = 0
+            
+            # 충돌 감지 (리셋 감지와 중복되지 않도록)
+            if not reset_detected_this_step:
+                # 방법 1: 플레이어가 사라지거나 크기가 크게 줄어듦 → -5.0 점 (게임 리셋)
+                if red_pixels < 50 and self.total_steps > 5:
+                    collision_detected = True
+                    reward -= 5.0
+                    self.deaths += 1
+                    print(f"  [Reward] Death! -5.0 (Player disappeared, Total deaths: {self.deaths})")
+                
+                # 방법 2: 플레이어와 적의 중심 거리가 30px 이하 → -2.0 점 (직접 충돌)
+                elif (red_center is not None and blue_center is not None and blue_pixels > 100):
+                    distance = np.sqrt((red_center[0] - blue_center[0])**2 + 
+                                     (red_center[1] - blue_center[1])**2)
+                    collision_threshold = 30  # 픽셀 단위
+                    if distance < collision_threshold:
+                        collision_detected = True
+                        reward -= 2.0
+                        print(f"  [Reward] Collision! -2.0 (Distance: {distance:.1f}px)")
+        
+        # 4. 적 회피 보상 (충돌이 없을 때만)
+        if not collision_detected and red_center is not None and blue_center is not None:
+            distance = np.sqrt((red_center[0] - blue_center[0])**2 + 
+                             (red_center[1] - blue_center[1])**2)
+            safe_distance = 50  # 안전 거리 (픽셀)
+            
+            if distance > safe_distance:
+                # 적과 충분히 떨어져 있으면 작은 보상
+                reward += 0.005  # 회피 보상
+            elif distance > 30:
+                # 적과 적당히 떨어져 있으면 매우 작은 보상
+                reward += 0.001
 
-        # 4. 이동 보상 (목표를 향한 이동)
-        if red_center is not None and self.prev_red_position is not None:
-            # 초록 영역의 중심 (보통 오른쪽 끝)
-            # 간단히 오른쪽/위쪽으로 이동하는 것에 작은 보상
-            dx = red_center[0] - self.prev_red_position[0]
-            dy = red_center[1] - self.prev_red_position[1]
-
-            # 오른쪽으로 이동하면 약간의 보상
-            if dx > 0:
-                reward += 0.01
+        # 5. 목표 지향 보상: 목표(초록 영역)로의 거리 감소에 보상 (게임 클리어 전에만)
+        if not game_cleared and not collision_detected:
+            green_center = colors['green']['center']
+            if (red_center is not None and green_center is not None and 
+                colors['green']['pixels'] > 100):  # 초록 영역이 충분히 감지될 때만
+                # 플레이어와 초록 영역 중심점 사이의 거리 계산
+                distance_to_goal = np.sqrt((red_center[0] - green_center[0])**2 + 
+                                          (red_center[1] - green_center[1])**2)
+                
+                if self.prev_distance_to_goal is not None:
+                    # 거리 변화량 계산
+                    distance_change = self.prev_distance_to_goal - distance_to_goal
+                    
+                    if distance_change > 0:
+                        # 목표에 가까워졌으면 보상 (거리 감소량에 비례)
+                        # 거리가 가까울수록 더 큰 보상 (역비례)
+                        # 예: 100px -> 50px: 큰 보상, 200px -> 150px: 작은 보상
+                        base_reward = distance_change * 0.01
+                        # 거리가 가까울수록 보너스 (최대 거리 300px 가정)
+                        distance_bonus = max(0, (300 - distance_to_goal) / 300) * 0.05
+                        goal_reward = min(base_reward + distance_bonus, 0.15)  # 최대 0.15 보상
+                        reward += goal_reward
+                        if distance_change > 5:  # 큰 변화일 때만 로그
+                            print(f"  [Reward] Moving toward goal! +{goal_reward:.3f} (Distance: {distance_to_goal:.1f}px)")
+                    elif distance_change < -5:
+                        # 목표에서 멀어졌으면 작은 페널티 (너무 크지 않게)
+                        reward -= 0.001
+                
+                # 현재 거리를 저장
+                self.prev_distance_to_goal = distance_to_goal
+            elif red_center is None or green_center is None:
+                # 플레이어나 목표를 감지하지 못하면 거리 추적 초기화
+                self.prev_distance_to_goal = None
+        
+        # 6. 흰색 영역(시작 지점) 보상: 첫 출발할 때 흰색 부분으로 가면 보상
+        if not collision_detected and not game_cleared and red_center is not None:
+            white_mask = colors['white'].get('mask')
+            white_pixels = colors['white']['pixels']
+            if white_mask is not None and white_pixels > 100:
+                h, w = white_mask.shape[:2]
+                if 0 <= red_center[0] < w and 0 <= red_center[1] < h:
+                    if white_mask[red_center[1], red_center[0]] > 0:
+                        # 플레이어가 흰색 영역에 있으면 보상
+                        # 초기 위치에서 멀어졌을 때만 보상 (시작 지점을 벗어났을 때)
+                        if self.initial_red_position is not None:
+                            dist_from_start = np.sqrt((red_center[0] - self.initial_red_position[0])**2 + 
+                                                    (red_center[1] - self.initial_red_position[1])**2)
+                            if dist_from_start > 30:  # 시작 지점에서 30px 이상 떨어졌을 때
+                                reward += 0.01  # 흰색 영역에 있으면 작은 보상
+                        else:
+                            reward += 0.01  # 초기 위치가 없으면 기본 보상
 
         if red_center is not None:
             self.prev_red_position = red_center
 
-        # 5. 시간 페널티
-        reward -= 0.001
+        # 5. 시간 페널티: 너무 오래 걸리면 페널티 (스텝 수에 비례하여 증가)
+        base_time_penalty = 0.001  # 기본 시간 페널티
+        # 스텝 수가 증가할수록 페널티 증가 (예: 100스텝 = -0.001, 500스텝 = -0.005)
+        time_penalty = base_time_penalty * (1 + self.total_steps * 0.001)
+        reward -= time_penalty
 
         return reward
+
+    def _detect_reset(self, colors, red_center, red_pixels, yellow_pixels):
+        """
+        정확한 리셋 감지 (여러 조건 조합)
+        
+        리셋 감지 조건:
+        1. 플레이어가 초기 위치로 갑자기 돌아감 (거리 기반)
+        2. 코인 수가 초기값으로 크게 증가 (리셋으로 인한 코인 복구)
+        3. 플레이어가 사라졌다가 다시 나타남 (연속 프레임 체크)
+        
+        Returns:
+            bool: 리셋이 감지되었는지 여부
+        """
+        if self.total_steps < 10:  # 초기 프레임 제외
+            return False
+        
+        reset_signals = 0  # 리셋 신호 카운트
+        
+        # 조건 1: 플레이어가 초기 위치로 갑자기 돌아감
+        if (red_center is not None and self.initial_red_position is not None and 
+            self.prev_red_position is not None):
+            dist_to_initial = np.sqrt((red_center[0] - self.initial_red_position[0])**2 + 
+                                    (red_center[1] - self.initial_red_position[1])**2)
+            prev_dist_to_initial = np.sqrt((self.prev_red_position[0] - self.initial_red_position[0])**2 + 
+                                         (self.prev_red_position[1] - self.initial_red_position[1])**2)
+            
+            # 이전에는 멀었는데 갑자기 초기 위치로 돌아감 (20px 이내)
+            if prev_dist_to_initial > 50 and dist_to_initial < 20:
+                reset_signals += 1
+        
+        # 조건 2: 코인 수가 초기값으로 크게 증가 (리셋으로 인한 코인 복구)
+        if self.initial_yellow_pixels > 0:
+            # 코인이 크게 증가한 경우 (이전보다 200픽셀 이상 증가)
+            coin_increase = yellow_pixels - self.prev_yellow_pixels
+            # 초기값에 가까워진 경우 (현재 코인이 초기값의 90% 이상)
+            if (coin_increase > 200 and 
+                yellow_pixels >= self.initial_yellow_pixels * 0.9):
+                reset_signals += 1
+        
+        # 조건 3: 플레이어가 사라졌다가 다시 나타남 (연속 프레임 체크)
+        if red_pixels < 50:
+            self.consecutive_reset_frames += 1
+            # 연속으로 2프레임 이상 사라졌다가 다시 나타남
+            if self.consecutive_reset_frames >= 2:
+                reset_signals += 1
+        else:
+            self.consecutive_reset_frames = 0
+        
+        # 여러 조건을 만족하면 리셋으로 간주 (2개 이상 신호)
+        return reset_signals >= 2
+    
+    def _handle_reset(self, colors):
+        """
+        리셋 감지 후 상태 초기화
+        
+        리셋이 감지되었을 때 게임 상태를 초기 상태로 되돌림
+        """
+        # 초기 위치 재설정 (현재 위치가 초기 위치가 됨)
+        if colors['red']['center'] is not None:
+            self.initial_red_position = colors['red']['center']
+            self.prev_red_position = colors['red']['center']
+        
+        # 코인 수 재설정
+        yellow_pixels = colors['yellow']['pixels']
+        if yellow_pixels > 0:
+            self.initial_yellow_pixels = yellow_pixels
+            self.prev_yellow_pixels = yellow_pixels
+        
+        # 진행도 초기화
+        self.prev_progress = 0.0
+        
+        # 목표 거리 초기화
+        self.prev_distance_to_goal = None
+        
+        print(f"  [Reset] Game state reset (coins: {yellow_pixels} pixels, position: {colors['red']['center']})")
 
     def _check_done(self, observation, colors):
         """
@@ -608,8 +877,9 @@ class SWFGameEnv:
 
         종료 조건:
         1. 초록 영역 도달 (승리)
-        2. 최대 스텝 수 도달 (타임아웃)
-        3. 너무 많은 사망 (실패)
+        2. 플레이어 사망 (플레이어가 사라지거나 리셋됨)
+        3. 최대 스텝 수 도달 (타임아웃)
+        4. 너무 많은 사망 (실패)
         """
         # 1. 승리 조건: 모든 코인을 수집하고 초록 영역에 도달
         yellow_pixels = colors['yellow']['pixels']
@@ -620,13 +890,19 @@ class SWFGameEnv:
             print(f"  [Done] Victory! Level completed.")
             return True
 
-        # 2. 타임아웃
+        # 2. 플레이어 사망: 플레이어가 사라지거나 크기가 크게 줄어듦
+        red_pixels = colors['red']['pixels']
+        if red_pixels < 50 and self.total_steps > 5:  # 초기 프레임 제외
+            print(f"  [Done] Player died (pixels: {red_pixels}).")
+            return True
+
+        # 3. 타임아웃
         max_steps = 1000  # 최대 1000 스텝
         if self.total_steps >= max_steps:
             print(f"  [Done] Timeout at {self.total_steps} steps.")
             return True
 
-        # 3. 너무 많은 사망 (옵션, 학습 초기에는 끄는 것이 좋음)
+        # 4. 너무 많은 사망 (옵션, 학습 초기에는 끄는 것이 좋음)
         # if self.deaths >= 10:
         #     print(f"  [Done] Too many deaths: {self.deaths}")
         #     return True
@@ -648,11 +924,13 @@ class SWFGameEnv:
             print(f"Failed to close game: {e}")
 
     def get_observation_shape(self):
-        """관찰 공간의 shape 반환"""
+        """관찰 공간의 shape 반환 (프레임 스택 포함)"""
         if self.grayscale:
-            return (*self.resize_shape, 1)
+            # 그레이스케일: (H, W, 1) * 4 = (H, W, 4)
+            return (*self.resize_shape, self.frame_stack_size)
         else:
-            return (*self.resize_shape, 3)
+            # RGB: (H, W, 3) * 4 = (H, W, 12)
+            return (*self.resize_shape, 3 * self.frame_stack_size)
 
     def render(self, mode='human'):
         """렌더링 (이미 화면에 표시되므로 패스)"""
